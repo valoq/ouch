@@ -18,9 +18,10 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, PathFmt, copy_limited_decompression, file_size,
+        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression,
+        file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
-        is_path_stdin, resolve_path_conflict, user_wants_to_continue,
+        is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
     },
 };
 
@@ -69,7 +70,8 @@ pub fn prepare_decompress_target(
         let name = output_file_path.file_name().unwrap_or_default().to_os_string();
         let file_target = output_dir.join(&name);
         let claimed = claimed_targets.contains(&file_target);
-        let resolved = if !claimed && !file_target.fs_err_try_exists()? {
+        // symlink_metadata makes a symlink in the way a conflict, not a path to write through
+        let resolved = if !claimed && fs::symlink_metadata(&file_target).is_err() {
             file_target
         } else if let Some(p) = resolve_path_conflict(&file_target, question_policy, QuestionAction::Decompression)? {
             p
@@ -100,8 +102,10 @@ pub fn prepare_decompress_target(
     let is_cwd = target == *INITIAL_CURRENT_DIR;
     // merging several inputs into the CWD is intentional so the claimed check skips it
     let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
-    let is_valid = !claimed_by_earlier_input
-        && (is_cwd || !target.fs_err_try_exists()? || (target.is_dir() && target.read_dir()?.next().is_none()));
+    let existing = fs::symlink_metadata(&target).ok();
+    // a symlink is never a valid target, writing into it would leave the output directory
+    let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
+    let is_valid = !claimed_by_earlier_input && (is_cwd || existing.is_none() || is_empty_dir);
 
     let resolved = if is_valid {
         target
@@ -134,6 +138,12 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
 
     let input_is_stdin = is_path_stdin(options.input_file_path);
     let (first_extension, extensions) = split_first_compression_format(&options.formats);
+    // A split 7z archive is read and removed with all of its volumes
+    let volumes = if first_extension == SevenZip && extensions.is_empty() {
+        split_7z_volumes(options.input_file_path)?
+    } else {
+        Vec::new()
+    };
 
     // Grab previous decoder and wrap it inside of a new one
     let chain_reader_decoder = |format: &CompressionFormat, decoder: Box<dyn Read>| -> Result<Box<dyn Read>> {
@@ -197,6 +207,17 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            #[cfg(unix)]
+            let mut writer = {
+                use fs_err::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&final_output_path)?
+            };
+            #[cfg(not(unix))]
             let mut writer = fs::File::create(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
@@ -244,6 +265,11 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 // Bomb cap: abort if the in-memory decompressed image exceeds the limit
                 copy_limited_decompression(create_decoder_up_to_first_extension()?, &mut vec)?;
                 Box::new(io::Cursor::new(vec))
+            } else if !volumes.is_empty() {
+                Box::new(BufReader::with_capacity(
+                    BUFFER_CAPACITY,
+                    MultiVolumeReader::open(&volumes)?,
+                ))
             } else {
                 Box::new(BufReader::with_capacity(
                     BUFFER_CAPACITY,
@@ -260,7 +286,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         Rar => {
             let unpack_fn: Box<dyn FnOnce(&Path) -> Result<u64>> = if options.formats.len() > 1 || input_is_stdin {
                 // unrar's C API needs a path; spill the decoded stream into the wrapper dir.
-                let mut temp_file = tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(&dir)?;
+                let mut temp_file = tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(&dir)?;
                 copy_limited_decompression(create_decoder_up_to_first_extension()?, &mut temp_file)?;
                 Box::new(move |output_dir| {
                     crate::archive::rar::unpack_archive(
@@ -325,8 +351,15 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     }
 
     if !input_is_stdin && options.remove {
-        fs::remove_file(options.input_file_path)?;
-        info!("Removed input file {}", PathFmt(options.input_file_path));
+        let inputs = if volumes.is_empty() {
+            vec![options.input_file_path.to_path_buf()]
+        } else {
+            volumes
+        };
+        for path in &inputs {
+            fs::remove_file(path)?;
+            info!("Removed input file {}", PathFmt(path));
+        }
     }
 
     Ok(())
@@ -385,7 +418,7 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
         if name == wrapper_name {
             // Stage under a random name to avoid colliding with the still-existing inner dir.
             let tmp = tempfile::Builder::new()
-                .prefix(".ouch-")
+                .prefix(".ouch-tmp-")
                 .tempfile_in(wrapper)?
                 .into_temp_path();
             fs::remove_file(&tmp)?;

@@ -194,6 +194,30 @@ fn ui_test_ok_decompress_multiple_files() {
 }
 
 #[test]
+fn ui_test_ok_decompress_multiple_files_7z() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    let inputs_dir = dir.join("input");
+    std::fs::create_dir(&inputs_dir).unwrap();
+
+    let output_dir = dir.join("output");
+    std::fs::create_dir(&output_dir).unwrap();
+
+    create_files_in(&inputs_dir, &["input", "input2", "input3"]);
+
+    let compress_command = format!("ouch compress {} output.7z", inputs_dir.display());
+    run_ouch(&compress_command, dir);
+
+    let decompress_command = format!("ouch decompress output.7z --dir {}", output_dir.display());
+
+    let stdout = run_ouch(&decompress_command, dir);
+
+    let mut lines: Vec<_> = stdout.lines().collect();
+    lines.sort();
+    ui!(lines.join("\n"));
+}
+
+#[test]
 fn ui_test_usage_help_flag() {
     ui!(output_to_string(ouch!("--help")));
     ui!(output_to_string(ouch!("-h")));
@@ -247,4 +271,69 @@ fn ui_test_err_decompress_output_file_exists() {
     // Try to decompress out.gz, which would extract to "out" (already exists)
     // Answer "s" (skip) to the conflict prompt
     ui!(run_ouch_with_stdin("ouch decompress out.gz", dir, Some("s\n")));
+}
+
+#[test]
+fn ui_test_err_decompress_tar_with_leftover_gzip_layer() {
+    // Regression test for https://github.com/ouch-org/ouch/issues/882:
+    // a file like `archive.tar.gz.gz` that got misnamed `archive.tgz` only has its
+    // outer gzip layer stripped by the `.tgz` extension, leaving the tar parser to
+    // choke on what is still gzip-compressed data. That used to surface as a raw,
+    // confusing `tar` crate error (e.g. "numeric field did not have utf-8 text").
+    let (_dropper, dir) = testdir().unwrap();
+
+    create_files_in(dir, &["input.txt"]);
+
+    // Build `archive.tar.gz.gz`: a tar archive, gzip-compressed twice.
+    run_ouch("ouch compress input.txt archive.tar.gz", dir);
+    run_ouch("ouch compress archive.tar.gz archive.tar.gz.gz", dir);
+    std::fs::remove_file(dir.join("archive.tar.gz")).unwrap();
+
+    // Misname it as `.tgz`, so only one gzip layer gets stripped before the tar parser runs.
+    std::fs::rename(dir.join("archive.tar.gz.gz"), dir.join("archive.tgz")).unwrap();
+
+    ui!(run_ouch("ouch decompress archive.tgz", dir));
+}
+
+#[test]
+fn test_decompress_tar_with_entry_name_colliding_with_compression_magic() {
+    // A valid tar archive whose first entry's filename happens to start with the same bytes
+    // as a compression format's magic number (bzip2's is "BZh") must still extract correctly:
+    // the leftover-compression check that ui_test_err_decompress_tar_with_leftover_gzip_layer
+    // exercises above must only fire once tar parsing has genuinely failed, not just because
+    // the raw start of a valid tar stream happens to collide with a magic sequence.
+    let (_dropper, dir) = testdir().unwrap();
+
+    create_files_in(dir, &["BZh-notes.txt"]);
+    std::fs::write(
+        dir.join("BZh-notes.txt"),
+        b"not actually bzip2, just a filename that starts like it",
+    )
+    .unwrap();
+
+    run_ouch("ouch compress BZh-notes.txt archive.tar", dir);
+
+    std::fs::create_dir(dir.join("output")).unwrap();
+    let output = run_ouch("ouch decompress archive.tar --dir output", dir);
+    assert!(
+        !output.to_lowercase().contains("error"),
+        "extraction should succeed, got: {output}"
+    );
+
+    let extracted = std::fs::read_to_string(dir.join("output").join("BZh-notes.txt")).unwrap();
+    assert_eq!(extracted, "not actually bzip2, just a filename that starts like it");
+}
+
+#[cfg(feature = "unrar")]
+#[test]
+fn ui_test_err_decompress_rar_file_name_too_long() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    // RAR5 archive with a single entry named after 300 `a`, longer than the 255 bytes most file systems allow.
+    let mut archive = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    archive.push("tests/data/long-filename.rar5.rar");
+    std::fs::copy(&archive, dir.join("long-filename.rar")).unwrap();
+
+    let output = run_ouch("ouch decompress long-filename.rar", dir).replace(&"a".repeat(300), "<LONG_NAME>");
+    ui!(output);
 }

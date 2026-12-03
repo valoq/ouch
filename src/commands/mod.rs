@@ -118,7 +118,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
                 }
-                policy.set_disabled(sandbox_disabled).apply()
+                policy.set_disabled(sandbox_disabled).apply()?
             };
 
             let level = if fast {
@@ -178,6 +178,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             here,
             remove,
         } => {
+            if files.iter().any(|path| is_path_stdin(path)) {
+                utils::io::set_stdin_is_input();
+            }
+
             let mut files_output_paths: Vec<_> = vec![];
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
@@ -188,15 +192,42 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let file_name = path.file_name().ok_or_else(|| Error::Custom {
                         reason: FinalError::with_title(format!("{} does not have a file name", PathFmt(path))),
                     })?;
-                    files_output_paths.push(file_name.into());
+                    let output_file_name = match <[u8] as ByteSlice>::from_os_str(file_name) {
+                        Some(bytes) if !is_path_stdin(path) => {
+                            let stripped = extension::strip_known_extensions_from_name(bytes, format.len());
+                            if stripped == bytes {
+                                utils::append_ascii_suffix_to_os_str(file_name, "-output")
+                            } else {
+                                stripped
+                                    .to_os_str()
+                                    .expect("stripped bytes came from an OsStr")
+                                    .to_owned()
+                            }
+                        }
+                        _ => file_name.to_owned(),
+                    };
+                    files_output_paths.push(output_file_name.into());
                     files_extensions.push(format.clone());
                 }
             } else {
                 for path in files.iter() {
-                    let (output_path, mut extensions) = extension::separate_known_extensions_from_name(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let (output_path, mut extensions) = match split_base
+                        .as_deref()
+                        .map(extension::separate_known_extensions_from_name)
+                    {
+                        Some(Ok(parsed)) => parsed,
+                        _ => extension::separate_known_extensions_from_name(path)?,
+                    };
                     let mut output_path = output_path.to_owned();
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(
+                        path,
+                        &extensions,
+                        question_policy,
+                        QuestionAction::Decompression,
+                    )? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension {
@@ -262,6 +293,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     if !is_path_stdin(f) {
                         policy.allow_read(sandbox::canonicalize_for_sandbox(f));
                     }
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
                 }
 
                 // Collect the directories the warnings refer to while building the policy.
@@ -304,7 +338,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
 
                 // Apply once and warn only about what a real sandbox cannot confine.
-                let enforced = policy.set_disabled(args.no_sandbox).apply();
+                let enforced = policy.set_disabled(args.no_sandbox).apply()?;
                 if enforced {
                     for target in home_targets {
                         warning!(
@@ -373,9 +407,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             } else {
                 for path in files.iter() {
-                    let mut extensions = extension::extensions_from_path(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let mut extensions = match split_base.as_deref().map(extension::extensions_from_path) {
+                        Some(Ok(extensions)) => extensions,
+                        _ => extension::extensions_from_path(path)?,
+                    };
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(path, &extensions, question_policy, QuestionAction::Listing)? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension { new_extension, .. } => {
@@ -403,7 +442,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
 
             // all spills share one private temp dir so the sandbox can allow their cleanup
             let rar_spill_dir = if flat_formats.iter().any(|fs| needs_spill(fs)) {
-                Some(tempfile::tempdir()?)
+                Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempdir()?)
             } else {
                 None
             };
@@ -413,7 +452,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let dir = rar_spill_dir
                         .as_ref()
                         .expect("spill dir is created when any input needs a spill");
-                    Some(tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(dir.path())?)
+                    Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(dir.path())?)
                 } else {
                     None
                 };
@@ -424,6 +463,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 let mut policy = SandboxPolicy::new();
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
                 }
                 if let Some(spill_dir) = &rar_spill_dir {
                     let canon = sandbox::canonicalize_for_sandbox(spill_dir.path());
@@ -436,7 +478,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                         policy.allow_remove_dir_in(parent.to_path_buf());
                     }
                 }
-                policy.set_disabled(args.no_sandbox).apply();
+                policy.set_disabled(args.no_sandbox).apply()?;
             }
 
             let list_options = ListOptions {

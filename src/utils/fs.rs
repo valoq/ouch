@@ -35,6 +35,19 @@ pub fn resolve_path_conflict(
     question_policy: QuestionPolicy,
     question_action: QuestionAction,
 ) -> Result<Option<PathBuf>> {
+    // a symlink here would send every write behind it out of the output directory
+    if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
+        // a link cannot be merged into, so only offer rename, overwrite or skip
+        return match user_wants_to_overwrite(path, question_policy, QuestionAction::Compression)? {
+            FileConflictOperation::Cancel => Ok(None),
+            FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
+            FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
+                fs::remove_file(path)?;
+                Ok(Some(path.to_path_buf()))
+            }
+        };
+    }
+
     if path.fs_err_try_exists()? {
         match user_wants_to_overwrite(path, question_policy, question_action)? {
             FileConflictOperation::Cancel => Ok(None),
@@ -52,16 +65,22 @@ pub fn resolve_path_conflict(
 
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
-    // Only an existing file clashes. Directories merge and other kinds fail on write.
-    if !path.is_file() {
-        return Ok(Some(path.to_path_buf()));
+    // a directory is merged into, anything else in the way is a conflict
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(Some(path.to_path_buf())),
+        Err(_) => return Ok(Some(path.to_path_buf())),
+        Ok(_) => {}
     }
 
-    // These choices fit a single file. They are rename or overwrite or skip.
+    // a single file offers rename, overwrite or skip
     match user_wants_to_overwrite(path, question_policy, QuestionAction::Compression)? {
         FileConflictOperation::Cancel => Ok(None),
         FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
-        FileConflictOperation::Overwrite | FileConflictOperation::Merge => Ok(Some(path.to_path_buf())),
+        FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
+            // unlink instead of writing through it, the old entry may be a link or a pipe
+            fs::remove_file(path)?;
+            Ok(Some(path.to_path_buf()))
+        }
     }
 }
 
@@ -182,8 +201,9 @@ pub fn validate_dest_inside_root(root: &Path, dest: &Path) -> Result<()> {
     let rel = dest.strip_prefix(root).map_err(|_| {
         FinalError::with_title("refusing to write outside extraction root").detail(format!("dest: {}", PathFmt(dest)))
     })?;
+    let parent_count = rel.components().count().saturating_sub(1);
     let mut probe = root.to_path_buf();
-    for comp in rel.components() {
+    for comp in rel.components().take(parent_count) {
         probe.push(comp);
         match fs::symlink_metadata(&probe) {
             Ok(md) if md.file_type().is_symlink() => {
@@ -197,6 +217,25 @@ pub fn validate_dest_inside_root(root: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Return `dest` under its canonical parent and fail if that parent is outside `root`.
+pub fn canonical_dest_inside_root(root: &Path, dest: &Path) -> Result<PathBuf> {
+    let file_name = dest.file_name().ok_or_else(|| {
+        FinalError::with_title("refusing to extract entry without a final path component")
+            .detail(format!("dest: {}", PathFmt(dest)))
+    })?;
+    let parent = dest.parent().unwrap_or(root);
+    let canon_parent = canonicalize(parent)?;
+    let canon_root = canonicalize(root)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(
+            FinalError::with_title("refusing to traverse on-disk symlink during extraction")
+                .detail(format!("path: {}", PathFmt(&canon_parent)))
+                .into(),
+        );
+    }
+    Ok(canon_parent.join(file_name))
 }
 
 /// LZMA/XZ dictionary memory cap (256 MiB). Bounds malformed-stream allocations
@@ -254,6 +293,24 @@ impl<R: Read> Read for LimitedReader<R> {
     }
 }
 
+/// Reads the umask by setting it to 0 and restoring the old value
+#[cfg(unix)]
+pub fn read_umask() -> u32 {
+    // SAFETY: umask only takes and returns a mode and touches no memory
+    let umask = unsafe {
+        let umask = libc::umask(0);
+        libc::umask(umask);
+        umask
+    };
+    umask as u32
+}
+
+/// Windows has no umask
+#[cfg(not(unix))]
+pub fn read_umask() -> u32 {
+    0
+}
+
 /// Strip setuid/setgid/sticky bits from an archive-supplied mode.
 pub fn sanitize_archive_mode(mode: u32) -> u32 {
     mode & 0o0777
@@ -276,11 +333,29 @@ impl Drop for CwdGuard {
     }
 }
 
-pub fn ensure_parent_dir_exists(file_path: &Path) -> io::Result<()> {
-    if let Some(parent) = file_path.parent()
-        && !parent.fs_err_try_exists()?
-    {
-        fs::create_dir_all(parent)?;
+/// Create each missing directory from `root` down to `dir` and fail if a component is a symlink.
+pub fn create_dir_inside_root(root: &Path, dir: &Path) -> Result<()> {
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        FinalError::with_title("refusing to create a directory outside extraction root")
+            .detail(format!("dir: {}", PathFmt(dir)))
+    })?;
+    let mut probe = root.to_path_buf();
+    for comp in rel.components() {
+        probe.push(comp);
+        match fs::symlink_metadata(&probe) {
+            Ok(md) if md.is_dir() => {}
+            Ok(md) => {
+                let title = if md.file_type().is_symlink() {
+                    "refusing to traverse on-disk symlink during extraction"
+                } else {
+                    "refusing to extract into a path that is not a directory"
+                };
+                return Err(FinalError::with_title(title)
+                    .detail(format!("path: {}", PathFmt(&probe)))
+                    .into());
+            }
+            Err(_) => fs::create_dir(&probe)?,
+        }
     }
     Ok(())
 }
@@ -298,10 +373,7 @@ pub fn cd_into_same_dir_as(filename: &Path) -> Result<PathBuf> {
 
 /// Check if a path refers to the same file as the output handle.
 pub fn is_same_file_as_output(path: &Path, output_handle: &Handle) -> bool {
-    if matches!(Handle::from_path(path), Ok(x) if &x == output_handle) {
-        return true;
-    }
-    false
+    matches!(Handle::from_path(path), Ok(x) if &x == output_handle)
 }
 
 /// Check if an IO error is caused by a broken symlink.
@@ -342,13 +414,22 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0x4C, 0x5A, 0x49, 0x50])
     }
     fn is_lz4(buf: &[u8]) -> bool {
-        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+        // ref https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
+        // Frame magic number 0x184D2204, legacy frame (`lz4 -l`) magic number 0x184C2102
+        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18]) || buf.starts_with(&[0x02, 0x21, 0x4C, 0x18])
     }
     fn is_sz(buf: &[u8]) -> bool {
         buf.starts_with(&[0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
     }
     fn is_zst(buf: &[u8]) -> bool {
-        buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        // Zstd frame magic, or a skippable frame magic 0x184D2A50..=0x184D2A5F
+        // (RFC 8878 section 3.1.2) such as the one pzstd writes first.
+        // Skippable frames may appear anywhere in a stream, including first,
+        // and the decoder skips them, so a stream starting with one is
+        // usually zstd. Note this is not a guarantee: LZ4 uses the same
+        // skippable frames, so an LZ4 stream starting with one is detected
+        // as zstd here as well.
+        buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) || matches!(buf, [0x50..=0x5F, 0x2A, 0x4D, 0x18, ..])
     }
     fn is_rar(buf: &[u8]) -> bool {
         // ref https://www.rarlab.com/technote.htm#rarsign
@@ -455,18 +536,28 @@ pub enum FileType {
     Symlink,
 }
 
-pub fn read_file_type(path: impl AsRef<Path>) -> Result<FileType> {
+/// Read the type of the file at `path`, without following symlinks.
+///
+/// Returns `Ok(None)` for special files (sockets, fifos, block and character devices), which
+/// archives cannot store, so callers skip them instead of failing.
+pub fn read_file_type(path: impl AsRef<Path>) -> Result<Option<FileType>> {
     use file_type_enum::FileType::*;
 
     let path = path.as_ref();
-    match file_type_enum::FileType::symlink_read_at(path)? {
-        Regular => Ok(FileType::Regular),
-        Directory => Ok(FileType::Directory),
-        Symlink => Ok(FileType::Symlink),
-        variant => Err(FinalError::with_title(format!("unsupported file type {variant}"))
-            .detail(format!("found at {}", PathFmt(path)))
-            .into()),
-    }
+    Ok(match file_type_enum::FileType::symlink_read_at(path)? {
+        Regular => Some(FileType::Regular),
+        Directory => Some(FileType::Directory),
+        Symlink => Some(FileType::Symlink),
+        _special_file => None,
+    })
+}
+
+/// Warn that a special file was left out of the archive being built.
+pub fn warn_skipping_special_file(path: &Path) {
+    crate::warning!(
+        "Skipping {}, archives cannot store special files like sockets and fifos",
+        PathFmt(path)
+    );
 }
 
 #[cfg(test)]
@@ -504,6 +595,42 @@ mod tests {
     }
 
     #[test]
+    fn try_infer_format_recognizes_lz4_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x04\x22\x4d\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_lz4_legacy_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x02\x21\x4c\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_zstd_skippable_frame_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        // Skippable frame magic 0x184D2A50, zero-length payload, then a
+        // standard zstd frame magic.
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"\x50\x2A\x4D\x18\x00\x00\x00\x00\x28\xB5\x2F\xFDrest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Zstd));
+
+        // Top of the skippable range (0x184D2A5F) with a payload.
+        let path = dir.path().join("b");
+        std::fs::write(&path, b"\x5F\x2A\x4D\x18\x04\x00\x00\x00META\x28\xB5\x2F\xFDrest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Zstd));
+
+        // Just outside the skippable range is not zstd.
+        let path = dir.path().join("c");
+        std::fs::write(&path, b"\x60\x2A\x4D\x18\x00\x00\x00\x00\x28\xB5\x2F\xFDrest").unwrap();
+        assert_eq!(try_infer_format(&path), None);
+    }
+
+    #[test]
     fn try_infer_format_returns_none_on_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.bin");
@@ -514,5 +641,56 @@ mod tests {
     #[test]
     fn try_infer_format_returns_none_on_missing_file() {
         assert_eq!(try_infer_format(Path::new("/nonexistent/path/to/nothing")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_inside_root_refuses_symlinked_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        let err = create_dir_inside_root(root.path(), &root.path().join("sub/inner")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.path().join("inner").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_dest_inside_root_refuses_symlinked_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        assert!(canonical_dest_inside_root(root.path(), &root.path().join("sub/file")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_extraction_conflict_unlinks_symlink_instead_of_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "keep").unwrap();
+        let link = root.path().join("file");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let dest = resolve_extraction_conflict(&link, QuestionPolicy::AlwaysYes).unwrap();
+        assert_eq!(dest.as_deref(), Some(link.as_path()));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_conflict_unlinks_symlinked_dir_and_keeps_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("old"), "keep").unwrap();
+        let link = root.path().join("out");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let dest = resolve_path_conflict(&link, QuestionPolicy::AlwaysYes, QuestionAction::Decompression).unwrap();
+        assert_eq!(dest.as_deref(), Some(link.as_path()));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read_to_string(outside.path().join("old")).unwrap(), "keep");
     }
 }

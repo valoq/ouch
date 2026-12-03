@@ -601,6 +601,58 @@ fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn special_files_are_skipped_when_compressing() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, net::UnixListener},
+    };
+
+    for ext in MainDirectoryExtension::iter() {
+        eprintln!("ext = {ext}");
+
+        let (_tempdir, dir) = testdir().unwrap();
+        let input = dir.join("input");
+        let output = dir.join("output");
+
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&output).unwrap();
+
+        fs::write(input.join("file.txt"), "Some content").unwrap();
+
+        // No archive format can store a socket or a fifo, and opening a fifo blocks forever
+        let _socket = UnixListener::bind(input.join("socket")).unwrap();
+        let fifo = CString::new(input.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+        let archive = dir.join(format!("archive.{ext}"));
+
+        crate::utils::cargo_bin()
+            .arg("compress")
+            .arg(&input)
+            .arg(&archive)
+            .assert()
+            .success();
+
+        crate::utils::cargo_bin()
+            .arg("decompress")
+            .arg(&archive)
+            .arg("-d")
+            .arg(&output)
+            .assert()
+            .success();
+
+        let mut unpacked = fs::read_dir(output.join("input"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        unpacked.sort();
+
+        assert_eq!(unpacked, ["file.txt"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn broken_symlink_error_when_compressing_with_follow_symlinks() {
     for ext in MainDirectoryExtension::iter() {
         eprintln!("ext = {ext}");
@@ -1067,6 +1119,7 @@ fn sevenz_list_should_not_failed() {
         .success();
 
     assert!(res.get_output().stdout.find(b"README.md").is_some());
+    assert!(res.get_output().stderr.find(b"The format '.7z'").is_some());
 }
 
 #[test]
@@ -1787,6 +1840,35 @@ fn decompress_concatenated_lz4_frames() {
     });
 }
 
+/// Files in the legacy lz4 frame format (`lz4 -l`, used for Linux kernel images) must be
+/// detected from their signature (issue #1104)
+#[test]
+fn decompress_lz4_legacy_frame_without_extension() {
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let original_content = b"legacy lz4 frame content\n".repeat(64);
+
+    // A legacy frame is its magic number followed by blocks prefixed with their compressed size
+    let block = lz4_flex::block::compress(&original_content);
+    let mut legacy_frame = 0x184C2102_u32.to_le_bytes().to_vec();
+    legacy_frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    legacy_frame.extend_from_slice(&block);
+
+    let input = test_dir.join("kernel");
+    fs::write(&input, legacy_frame).unwrap();
+
+    let output_dir = test_dir.join("output");
+    crate::utils::cargo_bin()
+        .arg("decompress")
+        .arg(&input)
+        .arg("--dir")
+        .arg(&output_dir)
+        .arg("--yes")
+        .assert()
+        .success();
+
+    assert_eq!(fs::read(output_dir.join("kernel-output")).unwrap(), original_content);
+}
+
 /// Zip entries whose stored mode lacks Unix file-type bits must fall back to default permissions.
 #[test]
 fn missing_file_type_unix_permissions() {
@@ -1848,10 +1930,10 @@ fn zip_special_permission_bits_are_stripped() {
         zip.finish().unwrap();
     }
 
-    // Set external_attributes to S_IFREG | setuid | setgid | sticky | 0o755.
+    // Set external_attributes to S_IFREG | setuid | setgid | sticky | 0o777.
     let mut bytes = std::fs::read(&suid_zip).unwrap();
     let cd = bytes.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
-    bytes[cd + 38..cd + 42].copy_from_slice(&((0o100000u32 | 0o7755) << 16).to_le_bytes());
+    bytes[cd + 38..cd + 42].copy_from_slice(&((0o100000u32 | 0o7777) << 16).to_le_bytes());
     std::fs::write(&suid_zip, &bytes).unwrap();
 
     let out_dir = test_dir.join("out");
@@ -1870,11 +1952,80 @@ fn zip_special_permission_bits_are_stripped() {
             .unwrap()
             .permissions()
             .mode();
-        // Permission bits are preserved.
-        assert_eq!(mode & 0o777, 0o755, "permission bits must be preserved");
+        // Permission bits are preserved minus the umask.
+        let expected = crate::utils::umasked(0o777, test_dir);
+        assert_eq!(
+            mode & 0o777,
+            expected,
+            "permission bits must be preserved minus the umask"
+        );
         // Setuid, setgid, and sticky bits are removed.
         assert_eq!(mode & 0o7000, 0, "special bits must be stripped");
     }
+}
+
+/// Tar modes lose special bits and get the umask applied
+#[cfg(unix)]
+#[test]
+fn tar_modes_are_applied_minus_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let archive = test_dir.join("modes.tar");
+    let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+    let mut append = |path: &str, entry_type: tar::EntryType, mode: u32| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(mode);
+        header.set_size(0);
+        header.set_cksum();
+        builder.append_data(&mut header, path, std::io::empty()).unwrap();
+    };
+    append("dir", tar::EntryType::Directory, 0o777);
+    append("file", tar::EntryType::Regular, 0o7777);
+    // A directory the owner cannot write must still be filled
+    append("ro", tar::EntryType::Directory, 0o577);
+    append("ro/file", tar::EntryType::Regular, 0o644);
+    builder.into_inner().unwrap();
+
+    let out_dir = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out_dir)
+        .assert()
+        .success();
+
+    let mode = |path: &str| fs::metadata(out_dir.join(path)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode("dir"), crate::utils::umasked(0o777, test_dir));
+    assert_eq!(mode("file"), crate::utils::umasked(0o777, test_dir));
+    assert_eq!(mode("ro"), crate::utils::umasked(0o577, test_dir));
+    assert_eq!(mode("ro/file"), crate::utils::umasked(0o644, test_dir));
+}
+
+/// Rar modes lose special bits and get the umask applied
+#[cfg(all(unix, feature = "unrar"))]
+#[test]
+fn rar_modes_are_applied_minus_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let mut archive = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // Contains `setuid` with mode 4777
+    archive.push("tests/data/setuid.rar");
+
+    let out_dir = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out_dir)
+        .assert()
+        .success();
+
+    let mode = fs::metadata(out_dir.join("setuid")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, crate::utils::umasked(0o777, test_dir));
 }
 
 /// Zip entries compressed with Zstandard (method 93) must list and decompress (issue #1062).
@@ -2139,6 +2290,38 @@ fn decompress_conflict_with_dev_null_stdin_exits_nonzero() {
     );
 }
 
+/// Prompts must not read answers from an archive piped through stdin.
+#[test]
+fn decompress_from_stdin_never_reads_answers_from_the_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("file.txt"), "new").unwrap();
+    for format in ["7z", "tar"] {
+        ouch!("-A", "c", dir.join("file.txt"), dir.join(format!("archive.{format}")));
+    }
+
+    // The memory use question takes its default answer
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["d", "-", "--format", "7z", "-d", "out"])
+        .pipe_stdin(dir.join("archive.7z"))
+        .unwrap()
+        .assert()
+        .success();
+    assert_eq!("new", fs::read_to_string(dir.join("out").join("file.txt")).unwrap());
+
+    // A file conflict fails and keeps the existing file
+    fs::write(dir.join("file.txt"), "old").unwrap();
+    let output = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["d", "-", "--format", "tar", "--here"])
+        .pipe_stdin(dir.join("archive.tar"))
+        .unwrap()
+        .assert()
+        .failure();
+    assert!(output.get_output().stderr.find(b"Stdin carries the archive").is_some());
+    assert_eq!("old", fs::read_to_string(dir.join("file.txt")).unwrap());
+}
+
 // Merging into a folder must ask per file instead of replacing files silently.
 #[test]
 fn merging_into_a_folder_asks_before_replacing_each_file() {
@@ -2216,4 +2399,136 @@ fn merging_a_rar_asks_before_replacing_each_file() {
         .assert()
         .success();
     assert_eq!("Testing 123\n", fs::read_to_string(out.join("testfile.txt")).unwrap());
+}
+
+/// Decompressing with `--format` must not write the output over the input file (issue #442).
+#[test]
+fn decompress_with_format_flag_does_not_overwrite_input() {
+    let (_tempdir, dir) = testdir().unwrap();
+
+    let source = dir.join("file");
+    fs::write(&source, "hello").unwrap();
+    let input = dir.join("file.zst.zst.zst");
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "--yes"])
+        .arg(&source)
+        .arg(&input)
+        .assert()
+        .success();
+
+    let archive_before = fs::read(&input).unwrap();
+
+    // Only the outermost `.zst` is undone, so the output name must be `file.zst.zst`.
+    // The exit status is not asserted here: when the output path collides with the input,
+    // the run truncates the input and then fails, and the assertions below must be the
+    // ones that report it.
+    let _ = crate::utils::cargo_bin_command()
+        .current_dir(dir)
+        .args(["decompress", "--yes", "--here", "--format", "zst"])
+        .arg(&input)
+        .status()
+        .unwrap();
+
+    assert_eq!(
+        fs::read(&input).unwrap(),
+        archive_before,
+        "the input archive must not be overwritten by its own decompressed output"
+    );
+    assert!(
+        dir.join("file.zst.zst").exists(),
+        "output should drop one known extension from the input name"
+    );
+}
+
+// Extraction must replace a symlink in the output folder instead of writing through it
+#[cfg(unix)]
+#[test]
+fn extraction_never_writes_through_a_symlink_in_the_output_folder() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("file.txt"), "archive").unwrap();
+    fs::write(src.join("sub").join("inner.txt"), "archive").unwrap();
+
+    for format in ["tar", "zip", "7z", "gz"] {
+        // a single gz file decompresses to file.txt, the archives also hold sub/inner.txt
+        let (archive, inputs): (_, &[&str]) = if format == "gz" {
+            (dir.join("file.txt.gz"), &["file.txt"])
+        } else {
+            (dir.join(format!("archive.{format}")), &["file.txt", "sub"])
+        };
+        crate::utils::cargo_bin()
+            .current_dir(&src)
+            .arg("compress")
+            .args(inputs)
+            .arg(&archive)
+            .assert()
+            .success();
+
+        let outside = dir.join(format!("outside-{format}"));
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("secret"), "secret").unwrap();
+        let out = dir.join(format!("out-{format}"));
+        fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), out.join("file.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("sub"), out.join("sub")).unwrap();
+
+        // run without the sandbox so the checks in ouch itself are tested, a refused entry may fail the run
+        let _ = crate::utils::cargo_bin_command()
+            .args(["--no-sandbox", "--yes", "decompress"])
+            .arg(&archive)
+            .arg("--dir")
+            .arg(&out)
+            .status()
+            .unwrap();
+
+        assert_eq!(
+            "secret",
+            fs::read_to_string(outside.join("secret")).unwrap(),
+            "{format}"
+        );
+        assert_eq!(0, fs::read_dir(outside.join("sub")).unwrap().count(), "{format}");
+    }
+}
+
+/// A split 7z archive is listed and decompressed from its first volume and the remove option deletes only its volumes.
+#[test]
+fn split_7z_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data").join("file.txt"), "split content").unwrap();
+    ouch!("-A", "c", dir.join("data"), dir.join("archive.7z"));
+    let archive = fs::read(dir.join("archive.7z")).unwrap();
+    fs::remove_file(dir.join("archive.7z")).unwrap();
+    for name in ["archive.7z", "backup.tar.7z"] {
+        for (index, chunk) in archive.chunks(archive.len().div_ceil(3)).enumerate() {
+            fs::write(dir.join(format!("{name}.{:03}", index + 1)), chunk).unwrap();
+        }
+    }
+    // Same name pattern but after the end of the archive
+    fs::write(dir.join("archive.7z.004"), "other").unwrap();
+
+    let list = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["list", "archive.7z.001"])
+        .assert()
+        .success();
+    assert!(list.get_output().stdout.find(b"data/file.txt").is_some());
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["decompress", "archive.7z.001", "--remove"])
+        .assert()
+        .success();
+    let file = dir.join("archive").join("data").join("file.txt");
+    assert_eq!("split content", fs::read_to_string(file).unwrap());
+    assert!((1..=3).all(|number| !dir.join(format!("archive.7z.{number:03}")).exists()));
+    assert!(dir.join("archive.7z.004").exists());
+
+    // An invalid archive name still finds the format by signature
+    ouch!("-A", "d", dir.join("backup.tar.7z.001"), "-d", dir.join("backup"));
+    let file = dir.join("backup").join("data").join("file.txt");
+    assert_eq!("split content", fs::read_to_string(file).unwrap());
 }

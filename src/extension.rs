@@ -1,6 +1,9 @@
 //! Our representation of all the supported compression formats.
 
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use CompressionFormat::*;
 use bstr::ByteSlice;
@@ -188,6 +191,20 @@ fn split_extension_at_end(name: &[u8]) -> Option<(&[u8], Extension)> {
     Some((new_name, ext))
 }
 
+/// Remove up to `max_count` trailing known extensions from a file name.
+///
+/// Used by `--format`, where the extensions in the path are not parsed, so the output name
+/// still has to be derived from the input name to avoid overwriting the input file.
+pub fn strip_known_extensions_from_name(mut name: &[u8], max_count: usize) -> &[u8] {
+    for _ in 0..max_count {
+        let Some((new_name, _)) = split_extension_at_end(name) else {
+            break;
+        };
+        name = new_name;
+    }
+    name
+}
+
 pub fn parse_format_flag(text: &str) -> Result<Vec<Extension>> {
     let extensions: Vec<Extension> = text
         .split('.')
@@ -263,6 +280,14 @@ pub fn separate_known_extensions_from_name(path: &Path) -> Result<(&Path, Vec<Ex
 /// Extracts extensions from a path, return only the list of extension objects
 pub fn extensions_from_path(path: &Path) -> Result<Vec<Extension>> {
     separate_known_extensions_from_name(path).map(|(_, extensions)| extensions)
+}
+
+/// Returns `archive.7z` for the first volume `archive.7z.001` of a split 7z archive.
+pub fn split_7z_base(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name().and_then(<[u8] as ByteSlice>::from_os_str)?;
+    let (base, number) = name.rsplit_once_str(b".")?;
+    let (_, extension) = split_extension_at_end(base)?;
+    (number == b"001" && extension.compression_formats == [SevenZip]).then(|| path.with_extension(""))
 }
 
 /// Panics if formats has an empty list of compression formats

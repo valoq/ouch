@@ -3,8 +3,9 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+    cmp::Reverse,
     collections::HashMap,
-    io::{self, prelude::*},
+    io::{self, BufReader, prelude::*},
     ops::Not,
     path::{Path, PathBuf},
 };
@@ -13,28 +14,88 @@ use fs_err as fs;
 use same_file::Handle;
 
 use crate::{
-    QuestionPolicy, Result,
+    QuestionPolicy, Result, UMASK,
     error::FinalError,
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonicalize, create_symlink, is_same_file_as_output,
-        read_file_type, resolve_extraction_conflict, sanitize_archive_mode, set_permission_mode,
-        validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, sanitize_archive_mode,
+        set_permission_mode, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        warn_skipping_special_file,
     },
     warning,
 };
 
+/// Magic bytes of common compression formats, checked against the start of a tar stream to
+/// give a clearer error when the data is still compressed (one extra layer of compression
+/// that the filename did not account for, e.g. an actual `.tar.gz.gz` misnamed `.tgz`).
+const LEFTOVER_COMPRESSION_MAGIC: &[(&[u8], &str)] = &[
+    (&[0x1f, 0x8b], "gzip"),
+    (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], "xz"),
+    (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
+    (&[0x04, 0x22, 0x4d, 0x18], "lz4"),
+];
+
+/// If `peeked` starts with the magic bytes of a known compression format, return that
+/// format's name so the caller can explain why tar parsing is failing.
+fn detect_leftover_compression(peeked: &[u8]) -> Option<&'static str> {
+    // bzip2 starts with "BZh", a level digit and the block magic. The "BZh" alone is plain ASCII
+    // that a tar header's filename field can start with, so the longer sequence is required.
+    let is_bzip2 = peeked.starts_with(b"BZh")
+        && matches!(peeked.get(3), Some(b'1'..=b'9'))
+        && peeked.get(4..10) == Some(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59][..]);
+    if is_bzip2 {
+        return Some("bzip2");
+    }
+
+    LEFTOVER_COMPRESSION_MAGIC
+        .iter()
+        .find(|(magic, _)| peeked.starts_with(magic))
+        .map(|(_, name)| *name)
+}
+
+/// Wraps a tar-parsing `io::Error` with a clearer explanation when the stream starts with the
+/// magic bytes of a known compression format. Only called once tar parsing has actually failed,
+/// so a valid tar archive is never misdiagnosed just because its first entry's filename happens
+/// to start with bytes that collide with a magic sequence (e.g. a tar whose first file is named
+/// `BZh-notes.txt` starts with the same three bytes as the bzip2 magic).
+fn with_leftover_compression_hint(err: io::Error, leftover_compression_format: Option<&'static str>) -> crate::Error {
+    match leftover_compression_format {
+        Some(format) => FinalError::with_title("Could not extract archive")
+            .detail(format!(
+                "The decompressed data is still {format}-compressed instead of being a tar archive"
+            ))
+            .detail("This usually means the file was compressed one more time than its extension suggests")
+            .hint("Rename the file to include the missing compression extension, or decompress the extra layer manually before extracting it")
+            .into(),
+        None => err.into(),
+    }
+}
+
 /// Unpacks the archive given by `archive` into the folder given by `into`.
 /// Assumes that output_folder is empty
 pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: QuestionPolicy) -> Result<u64> {
+    let mut reader = BufReader::new(reader);
+    // Peeked, but not acted on, before parsing: only used as a hint if parsing fails below, so a
+    // valid tar is never rejected just because its first bytes happen to collide with this.
+    let leftover_compression_format = detect_leftover_compression(reader.fill_buf()?);
+
     let mut archive = tar::Archive::new(reader);
+    // Remove the umask bits from every extracted mode
+    archive.set_mask(*UMASK);
 
     let mut files_unpacked = 0;
     let mut read_only_dirs_and_modes = Vec::new();
 
-    for entry in archive.entries()? {
-        let mut entry = entry?;
+    let entries = archive
+        .entries()
+        .map_err(|err| with_leftover_compression_hint(err, leftover_compression_format))?;
+
+    for (index, entry) in entries.enumerate() {
+        // Leftover compression breaks the very first header, so a later failure is a different problem.
+        let mut entry = entry
+            .map_err(|err| with_leftover_compression_hint(err, leftover_compression_format.filter(|_| index == 0)))?;
 
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
@@ -50,7 +111,13 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_symlink_target(&safe_relpath, &target)?;
                 validate_dest_inside_root(output_folder, &full_path)?;
-                create_symlink(&target, &full_path)?;
+
+                let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
+                    continue;
+                };
+                let dest = canonical_dest_inside_root(output_folder, &dest)?;
+                create_symlink(&target, &dest)?;
+                written = Some(dest);
             }
             tar::EntryType::Link => {
                 let raw_link = entry.path()?.into_owned();
@@ -66,27 +133,39 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_dest_inside_root(output_folder, &full_link_path)?;
                 validate_dest_inside_root(output_folder, &full_target_path)?;
-                fs::hard_link(&full_target_path, &full_link_path)?;
+
+                let Some(dest) = resolve_extraction_conflict(&full_link_path, question_policy)? else {
+                    continue;
+                };
+                let dest = canonical_dest_inside_root(output_folder, &dest)?;
+                fs::hard_link(&full_target_path, &dest)?;
+                written = Some(dest);
             }
             tar::EntryType::Regular | tar::EntryType::GNUSparse => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
                 let full_path = output_folder.join(&safe_relpath);
 
+                validate_dest_inside_root(output_folder, &full_path)?;
+
                 let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
                     continue;
                 };
 
-                if dest == full_path {
+                let dest = if dest == full_path {
                     entry.unpack_in(output_folder)?;
+                    dest
                 } else {
+                    let dest = canonical_dest_inside_root(output_folder, &dest)?;
                     entry.unpack(&dest)?;
-                }
+                    dest
+                };
                 written = Some(dest);
             }
             tar::EntryType::Directory => {
                 let original_mode = entry.header().mode()?;
-                let is_writeable = (original_mode & 0o200) != 0;
+                let mode = sanitize_archive_mode(original_mode) & !*UMASK;
+                let is_writeable = (mode & 0o300) == 0o300;
 
                 // this is no-op when dir already exists, errs if a file with another type is found there
                 entry.unpack_in(output_folder)?;
@@ -97,10 +176,10 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     let original_path = entry.path()?.to_path_buf();
                     let safe_relpath = validate_entry_path(&original_path)?;
                     let unpacked = output_folder.join(&safe_relpath);
-                    set_permission_mode(&unpacked, sanitize_archive_mode(original_mode) | 0o200)?;
+                    set_permission_mode(&unpacked, mode | 0o300)?;
 
                     // Store the absolute path because the restore loop runs without changing directory.
-                    read_only_dirs_and_modes.push((unpacked, sanitize_archive_mode(original_mode)));
+                    read_only_dirs_and_modes.push((unpacked, mode));
                 }
             }
             _ => continue,
@@ -119,8 +198,9 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         files_unpacked += 1;
     }
 
-    // Restore original mode for read-only dirs we made writeable
+    // Restore original modes deepest first, a parent without search would block its children
     if cfg!(unix) {
+        read_only_dirs_and_modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
         for (path, mode) in &read_only_dirs_and_modes {
             set_permission_mode(path, *mode)?;
         }
@@ -185,6 +265,20 @@ where
         for entry in iter {
             let path = entry?;
 
+            let (metadata, file_type) = {
+                if follow_symlinks {
+                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
+                } else {
+                    (path.symlink_metadata()?, read_file_type(&path)?)
+                }
+            };
+
+            // Skip special files before anything opens the path, opening a fifo blocks
+            let Some(file_type) = file_type else {
+                warn_skipping_special_file(&path);
+                continue;
+            };
+
             // Avoid compressing the output file into itself
             if let Ok(handle) = output_handle.as_ref()
                 && is_same_file_as_output(&path, handle)
@@ -194,14 +288,6 @@ where
             }
 
             info!("Compressing {}", PathFmt(&path));
-
-            let (metadata, file_type) = {
-                if follow_symlinks {
-                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
-                } else {
-                    (path.symlink_metadata()?, read_file_type(&path)?)
-                }
-            };
 
             // Treat unix hardlinks (ignore directory, since user-created directory hard links are
             // not a thing)
@@ -263,4 +349,25 @@ where
     }
 
     Ok(builder.into_inner()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_leftover_compression;
+
+    #[test]
+    fn detects_real_bzip2_stream() {
+        assert_eq!(detect_leftover_compression(b"BZh91AY&SY\x00\x00"), Some("bzip2"));
+    }
+
+    #[test]
+    fn ignores_filenames_that_start_like_bzip2() {
+        assert_eq!(detect_leftover_compression(b"BZh-notes.txt\0\0\0\0"), None);
+        assert_eq!(detect_leftover_compression(b"BZh1-report.txt\0\0"), None);
+    }
+
+    #[test]
+    fn detects_gzip_stream() {
+        assert_eq!(detect_leftover_compression(&[0x1f, 0x8b, 0x08, 0x00]), Some("gzip"));
+    }
 }
